@@ -1448,14 +1448,23 @@ type VirtualMachineRevisionData struct {
 	Spec virtv1.VirtualMachineSpec `json:"spec"`
 }
 
-// conditionallyBumpGenerationAnnotationOnVmi will check whether the
-// generation annotation needs to be bumped on the VMI, and then bump that
-// annotation if needed. The checks are:
-// 1. If the generation has not changed, do not bump.
-// 2. Bump for matching templates or scheduling changes already applied to the VMI.
-//
-// Note that if only the Run Strategy of the VM has changed, the generaiton
-// annotation will still be bumped, since this does not affect the VMI.
+// liveSchedulingMatches compares the VMI with the same effective settings used
+// by the live affinity and toleration handlers. An instancetype can supply a node selector.
+func (c *Controller) liveSchedulingMatches(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineInstance) (bool, error) {
+	if vm.Spec.Instancetype != nil || vm.Spec.Preference != nil {
+		vm = vm.DeepCopy()
+		if err := c.instancetypeController.ApplyToVM(vm); err != nil {
+			return false, err
+		}
+	}
+	desired := &vm.Spec.Template.Spec
+	return equality.Semantic.DeepEqual(desired.Affinity, vmi.Spec.Affinity) &&
+		equality.Semantic.DeepEqual(desired.NodeSelector, vmi.Spec.NodeSelector) &&
+		equality.Semantic.DeepEqual(desired.Tolerations, vmi.Spec.Tolerations), nil
+}
+
+// conditionallyBumpGenerationAnnotationOnVmi advances the generation when the
+// template matches the boot revision apart from applied live scheduling changes.
 func (c *Controller) conditionallyBumpGenerationAnnotationOnVmi(vm *virtv1.VirtualMachine, vmi *virtv1.VirtualMachineInstance) (*virtv1.VirtualMachineInstance, error) {
 	if vmi == nil || vm == nil {
 		return vmi, nil
@@ -1483,16 +1492,18 @@ func (c *Controller) conditionallyBumpGenerationAnnotationOnVmi(vm *virtv1.Virtu
 	}
 
 	bootTemplate := revisionSpec.Spec.Template
-	matches := equality.Semantic.DeepEqual(bootTemplate, vm.Spec.Template)
-	if !matches && bootTemplate != nil && c.clusterConfig.IsVMRolloutStrategyLiveUpdate() {
-		// The revision is a boot snapshot. Compare its local copy with scheduling
-		// fields from the observed VMI, never with a patch still pending on it.
-		bootTemplate.Spec.Affinity = vmi.Spec.Affinity
-		bootTemplate.Spec.NodeSelector = vmi.Spec.NodeSelector
-		bootTemplate.Spec.Tolerations = vmi.Spec.Tolerations
-		matches = equality.Semantic.DeepEqual(bootTemplate, vm.Spec.Template)
+	if bootTemplate != nil && vm.Spec.Template != nil && c.clusterConfig.IsVMRolloutStrategyLiveUpdate() {
+		// A rollback can match the boot template while the VMI still has the previous settings.
+		applied, err := c.liveSchedulingMatches(vm, vmi)
+		if err != nil || !applied {
+			return vmi, err
+		}
+		// Ignore only the verified fields in the locally decoded revision.
+		bootTemplate.Spec.Affinity = vm.Spec.Template.Spec.Affinity
+		bootTemplate.Spec.NodeSelector = vm.Spec.Template.Spec.NodeSelector
+		bootTemplate.Spec.Tolerations = vm.Spec.Template.Spec.Tolerations
 	}
-	if matches {
+	if equality.Semantic.DeepEqual(bootTemplate, vm.Spec.Template) {
 		patchedVMI, err := c.patchVmGenerationAnnotationOnVmi(vm.Generation, vmi)
 		if err != nil {
 			return vmi, err
