@@ -1995,6 +1995,50 @@ var _ = Describe("VirtualMachine", func() {
 					setAffinity(spec)
 					spec.Domain.CPU = &v1.CPU{Cores: 4}
 				}
+				checkGeneration := func(observed *v1.VirtualMachineInstance, expected int64) {
+					GinkgoHelper()
+					updated, err := controller.conditionallyBumpGenerationAnnotationOnVmi(vm, observed)
+					Expect(err).NotTo(HaveOccurred())
+					_, err = controller.syncGenerationInfo(vm, updated, log.DefaultLogger())
+					Expect(err).NotTo(HaveOccurred())
+					Expect(vm.Status.DesiredGeneration).To(Equal(vm.Generation))
+					Expect(vm.Status.ObservedGeneration).To(Equal(expected))
+					instances := virtFakeClient.KubevirtV1().VirtualMachineInstances(vm.Namespace)
+					persisted, err := instances.Get(context.Background(), vmi.Name, metav1.GetOptions{})
+					Expect(err).NotTo(HaveOccurred())
+					Expect(persisted.Annotations[v1.VirtualMachineGenerationAnnotation]).To(Equal(strconv.FormatInt(expected, 10)))
+				}
+
+				DescribeTable("waits for a live scheduling rollback before advancing generation", func(change func(*v1.VirtualMachineInstanceSpec)) {
+					testutils.UpdateFakeKubeVirtClusterConfig(kvStore, &v1.KubeVirt{
+						Spec: v1.KubeVirtSpec{Configuration: v1.KubeVirtConfiguration{VMRolloutStrategy: &liveUpdate}},
+					})
+					vm.Generation = 1
+					revision, err := controller.createVMRevision(vm)
+					Expect(err).NotTo(HaveOccurred())
+					vmi.Status.VirtualMachineRevisionName = revision
+
+					// The VM has returned to its boot template, but the VMI still has generation 2's settings.
+					setGenerationAnnotationOnVmi(2, vmi)
+					change(&vmi.Spec)
+					vm.Generation = 3
+					instances := virtFakeClient.KubevirtV1().VirtualMachineInstances(vm.Namespace)
+					previous, err := instances.Create(context.Background(), vmi, metav1.CreateOptions{})
+					Expect(err).NotTo(HaveOccurred())
+
+					checkGeneration(previous, 2)
+					Expect(controller.handleAffinityChangeRequest(vm, previous)).To(Succeed())
+					Expect(controller.handleTolerationsChangeRequest(vm, previous)).To(Succeed())
+					checkGeneration(previous, 2)
+					current, err := instances.Get(context.Background(), vmi.Name, metav1.GetOptions{})
+					Expect(err).NotTo(HaveOccurred())
+					checkGeneration(current, 3)
+				},
+					Entry("affinity", setAffinity),
+					Entry("node selector", setSelector),
+					Entry("tolerations", setTolerations),
+				)
+
 				DescribeTable("tracks live scheduling changes", func(strategy v1.VMRolloutStrategy, desired, applied func(*v1.VirtualMachineInstanceSpec), expected int64) {
 					testutils.UpdateFakeKubeVirtClusterConfig(kvStore, &v1.KubeVirt{
 						Spec: v1.KubeVirtSpec{Configuration: v1.KubeVirtConfiguration{VMRolloutStrategy: &strategy}},
@@ -2014,15 +2058,7 @@ var _ = Describe("VirtualMachine", func() {
 					running, err := instances.Create(context.Background(), vmi, metav1.CreateOptions{})
 					Expect(err).NotTo(HaveOccurred())
 
-					updated, err := controller.conditionallyBumpGenerationAnnotationOnVmi(vm, running)
-					Expect(err).NotTo(HaveOccurred())
-					_, err = controller.syncGenerationInfo(vm, updated, log.DefaultLogger())
-					Expect(err).NotTo(HaveOccurred())
-					Expect(vm.Status.DesiredGeneration).To(Equal(vm.Generation))
-					Expect(vm.Status.ObservedGeneration).To(Equal(expected))
-					persisted, err := instances.Get(context.Background(), vmi.Name, metav1.GetOptions{})
-					Expect(err).NotTo(HaveOccurred())
-					Expect(persisted.Annotations[v1.VirtualMachineGenerationAnnotation]).To(Equal(strconv.FormatInt(expected, 10)))
+					checkGeneration(running, expected)
 				},
 					Entry("after affinity reaches the VMI", liveUpdate, setAffinity, setAffinity, int64(2)),
 					Entry("after node selector reaches the VMI", liveUpdate, setSelector, setSelector, int64(2)),
@@ -4788,6 +4824,32 @@ var _ = Describe("VirtualMachine", func() {
 
 				err = preferenceInformerStore.Add(preference)
 				Expect(err).NotTo(HaveOccurred())
+			})
+
+			It("uses the instancetype node selector when observing live scheduling", func() {
+				testutils.UpdateFakeKubeVirtClusterConfig(kvStore, &v1.KubeVirt{
+					Spec: v1.KubeVirtSpec{Configuration: v1.KubeVirtConfiguration{VMRolloutStrategy: &liveUpdate}},
+				})
+				instancetype := instancetypeObj.DeepCopy()
+				instancetype.Spec.NodeSelector = map[string]string{"disk": "ssd"}
+				Expect(instancetypeInformerStore.Update(instancetype)).To(Succeed())
+				vm.Spec.Instancetype = &v1.InstancetypeMatcher{Name: instancetype.Name, Kind: instancetypeapi.SingularResourceName}
+				vm.Generation = 1
+				revision, err := controller.createVMRevision(vm)
+				Expect(err).NotTo(HaveOccurred())
+				_, vmi := watchtesting.DefaultVirtualMachine(true)
+				vmi.Status.VirtualMachineRevisionName = revision
+				setGenerationAnnotationOnVmi(vm.Generation, vmi)
+				vmi.Spec.NodeSelector = maps.Clone(instancetype.Spec.NodeSelector)
+				instances := virtFakeClient.KubevirtV1().VirtualMachineInstances(vm.Namespace)
+				running, err := instances.Create(context.Background(), vmi, metav1.CreateOptions{})
+				Expect(err).NotTo(HaveOccurred())
+
+				vm.Generation++
+				updated, err := controller.conditionallyBumpGenerationAnnotationOnVmi(vm, running)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(updated.Annotations[v1.VirtualMachineGenerationAnnotation]).To(Equal("2"))
+				Expect(vm.Spec.Template.Spec.NodeSelector).To(BeNil())
 			})
 
 			It("should capture instance type and preference RevisionNames in VirtualMachine ControllerRevision", func() {
