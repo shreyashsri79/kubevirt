@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"strconv"
 	"strings"
 	"time"
 
@@ -1976,6 +1977,62 @@ var _ = Describe("VirtualMachine", func() {
 					// Reset every time
 					vm, vmi = watchtesting.DefaultVirtualMachine(true)
 				})
+
+				setAffinity := func(spec *v1.VirtualMachineInstanceSpec) {
+					spec.Affinity = &k8sv1.Affinity{NodeAffinity: &k8sv1.NodeAffinity{}}
+				}
+				setSelector := func(spec *v1.VirtualMachineInstanceSpec) {
+					spec.NodeSelector = map[string]string{"disk": "ssd"}
+				}
+				setTolerations := func(spec *v1.VirtualMachineInstanceSpec) {
+					spec.Tolerations = []k8sv1.Toleration{{Key: "dedicated", Operator: k8sv1.TolerationOpExists}}
+				}
+				setAffinityAndSelector := func(spec *v1.VirtualMachineInstanceSpec) {
+					setAffinity(spec)
+					setSelector(spec)
+				}
+				setAffinityAndCPU := func(spec *v1.VirtualMachineInstanceSpec) {
+					setAffinity(spec)
+					spec.Domain.CPU = &v1.CPU{Cores: 4}
+				}
+				DescribeTable("tracks live scheduling changes", func(strategy v1.VMRolloutStrategy, desired, applied func(*v1.VirtualMachineInstanceSpec), expected int64) {
+					testutils.UpdateFakeKubeVirtClusterConfig(kvStore, &v1.KubeVirt{
+						Spec: v1.KubeVirtSpec{Configuration: v1.KubeVirtConfiguration{VMRolloutStrategy: &strategy}},
+					})
+					vm.Generation = 1
+					revision, err := controller.createVMRevision(vm)
+					Expect(err).NotTo(HaveOccurred())
+					vmi.Status.VirtualMachineRevisionName = revision
+					setGenerationAnnotationOnVmi(vm.Generation, vmi)
+
+					vm.Generation++
+					desired(&vm.Spec.Template.Spec)
+					if applied != nil {
+						applied(&vmi.Spec)
+					}
+					instances := virtFakeClient.KubevirtV1().VirtualMachineInstances(vm.Namespace)
+					running, err := instances.Create(context.Background(), vmi, metav1.CreateOptions{})
+					Expect(err).NotTo(HaveOccurred())
+
+					updated, err := controller.conditionallyBumpGenerationAnnotationOnVmi(vm, running)
+					Expect(err).NotTo(HaveOccurred())
+					_, err = controller.syncGenerationInfo(vm, updated, log.DefaultLogger())
+					Expect(err).NotTo(HaveOccurred())
+					Expect(vm.Status.DesiredGeneration).To(Equal(vm.Generation))
+					Expect(vm.Status.ObservedGeneration).To(Equal(expected))
+					persisted, err := instances.Get(context.Background(), vmi.Name, metav1.GetOptions{})
+					Expect(err).NotTo(HaveOccurred())
+					Expect(persisted.Annotations[v1.VirtualMachineGenerationAnnotation]).To(Equal(strconv.FormatInt(expected, 10)))
+				},
+					Entry("after affinity reaches the VMI", liveUpdate, setAffinity, setAffinity, int64(2)),
+					Entry("after node selector reaches the VMI", liveUpdate, setSelector, setSelector, int64(2)),
+					Entry("after tolerations reach the VMI", liveUpdate, setTolerations, setTolerations, int64(2)),
+					Entry("after both scheduling changes reach the VMI", liveUpdate, setAffinityAndSelector, setAffinityAndSelector, int64(2)),
+					Entry("while only one of two changes has reached the VMI", liveUpdate, setAffinityAndSelector, setAffinity, int64(1)),
+					Entry("while the VMI still has the old affinity", liveUpdate, setAffinity, nil, int64(1)),
+					Entry("with a pending CPU change", liveUpdate, setAffinityAndCPU, setAffinity, int64(1)),
+					Entry("under staged rollout", stage, setAffinity, setAffinity, int64(1)),
+				)
 
 				DescribeTable("should conditionally bump the generation annotation on the vmi", func(initialAnnotations map[string]string, desiredAnnotations map[string]string, revisionVmSpec v1.VirtualMachineSpec, newVMSpec v1.VirtualMachineSpec, vmGeneration int64, desiredErr error, expectPatch bool) {
 					// Spec and generation for the vmRevision and 'old' objects
