@@ -1452,7 +1452,7 @@ type VirtualMachineRevisionData struct {
 // generation annotation needs to be bumped on the VMI, and then bump that
 // annotation if needed. The checks are:
 // 1. If the generation has not changed, do not bump.
-// 2. Only bump if the templates are the same.
+// 2. Bump for matching templates or scheduling changes already applied to the VMI.
 //
 // Note that if only the Run Strategy of the VM has changed, the generaiton
 // annotation will still be bumped, since this does not affect the VMI.
@@ -1482,8 +1482,17 @@ func (c *Controller) conditionallyBumpGenerationAnnotationOnVmi(vm *virtv1.Virtu
 		return vmi, err
 	}
 
-	// If the templates are the same, we can safely bump the annotation.
-	if equality.Semantic.DeepEqual(revisionSpec.Spec.Template, vm.Spec.Template) {
+	bootTemplate := revisionSpec.Spec.Template
+	matches := equality.Semantic.DeepEqual(bootTemplate, vm.Spec.Template)
+	if !matches && bootTemplate != nil && c.clusterConfig.IsVMRolloutStrategyLiveUpdate() {
+		// The revision is a boot snapshot. Compare its local copy with scheduling
+		// fields from the observed VMI, never with a patch still pending on it.
+		bootTemplate.Spec.Affinity = vmi.Spec.Affinity
+		bootTemplate.Spec.NodeSelector = vmi.Spec.NodeSelector
+		bootTemplate.Spec.Tolerations = vmi.Spec.Tolerations
+		matches = equality.Semantic.DeepEqual(bootTemplate, vm.Spec.Template)
+	}
+	if matches {
 		patchedVMI, err := c.patchVmGenerationAnnotationOnVmi(vm.Generation, vmi)
 		if err != nil {
 			return vmi, err
